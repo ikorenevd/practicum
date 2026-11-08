@@ -22,80 +22,40 @@ int count_loc_max(char* file_name, int* count)
         return -1;
 
     std::FILE* fi = std::fopen(file_name, "r");
-    if (fi == nullptr)
+    if (fi == 0)
         return -1;
- 
+
+    *count = 0;
     int length = 0;
     double prev = 0.;
     double curr = 0.;
-    double next = 0.;    
-    *count = 0;
+    double next = 0.;
+    int read_status = 0;
 
-    if (std::fscanf(fi, "%lf", &prev) == 1)
+    while ((read_status = std::fscanf(fi, "%lf", &next)) == 1)
     {
-        length++;
-        if (!std::isfinite(prev) || std::isnan(prev))
-        {
-            std::fclose(fi);
-            return -2;
-        }
-    }
-    else
-    {
-        char c = 0;
-        if ((std::fscanf(fi, " %c", &c) == EOF) && !std::ferror(fi))
-        {
-            std::fclose(fi);
-            return 0;
-        }
-        std::fclose(fi);
-        return -2;
-    }
-    
-    if (std::fscanf(fi, "%lf", &curr) == 1)
-    {
-        if (!std::isfinite(curr) || std::isnan(curr))
-        {
-            std::fclose(fi);
-            return -2;
-        }
-        length++;
-    }
-    else
-    {
-        char c = 0;
-        if ((std::fscanf(fi, " %c", &c) == EOF) && !std::ferror(fi))
-        {
-            std::fclose(fi);
-            return 0;
-        }
-        std::fclose(fi);
-        return -2;
-    }
-
-    while (std::fscanf(fi, "%lf", &next) == 1)
-    {
-        if (!std::isfinite(next) || std::isnan(next))
+        if (std::isnan(next) || std::isinf(next))
         {
             std::fclose(fi);
             return -2;
         }
 
-        if (curr > prev && curr > next)
+        if (length >= 2 && 
+            curr > prev && curr > next)
             (*count)++;
-        
+
         prev = curr;
         curr = next;
+        length++;
     }
 
-    char c;
-    bool flag = (std::fscanf(fi, " %c", &c) == EOF) && !std::ferror(fi);
-    std::fclose(fi);    
+    bool flag = read_status == EOF && !std::ferror(fi);
+    std::fclose(fi);
 
-    if (!flag)
-        return -3;
+    if (flag)
+        return 0;
 
-    return 0;
+    return length < 2 ? -2 : -3;
 }
 
 void* thread_function(void* _arg)
