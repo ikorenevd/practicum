@@ -5,8 +5,7 @@ enum STATUS
     Finished      =  1,
     Ok            =  0,
     ErrorOpenFile = -1,
-    ErrorReadData = -2,
-    Abort         = -3
+    ErrorReadData = -2
 };
 
 struct Gate
@@ -27,11 +26,10 @@ class Args
 
         int o_length = 0;  // количество элементов в последовательности
         double o_min = 0.; // локальный минимум
-        // double g_min = 0.; // минимум из минимумов
 
         pthread_barrier_t* g_barrier = 0;
         int local_result = 0;
-        int* g_result = 0; // будем в самом потеке записывать через мьюетксы
+        STATUS* g_status = 0; // общая ошибка
 
         Gate* g_gate = 0; // нужно для входа в сами потоки, чтобы не было проблем с выходом и отчищением памяти
         STATUS o_status = STATUS::Ok;
@@ -75,68 +73,56 @@ void* thread_function(void* _args)
     else
     {
         // считаем и находим минимум
-        double el;
-        double min;
+        double value;
         int scan_status;
-        while ((scan_status = std::fscanf(file, "%lf", &el)) == 1)
+
+        while ((scan_status = std::fscanf(file, "%lf", &value)) == 1)
         {
-            if (std::isinf(el) || std::isnan(el))
+            if (std::isinf(value) || std::isnan(value))
             {
                 args->o_status = STATUS::ErrorReadData;
                 break;
             }
+            if (length == 0 || value < args->o_min)
+                args->o_min = value;
             length++;
-            if (length == 1)
-            min = el;
-            min = std::min(el, min);
         }
-        bool flag = scan_status == EOF;
+
+        if (scan_status != EOF || std::ferror(file))
+            args->o_status = STATUS::ErrorReadData;
         std::fclose(file);
-        if (!flag)
-        args->o_status = STATUS::ErrorReadData;
-        
-        args->o_min = min;
     }
 
     pthread_barrier_wait(barrier);
 
-    // превый тред проверяет все остальные треды и ищет минимальных элемент среди всех минимумов каждого потока
+    // Поток 0 проверяет ошибки и находит общий минимум по непустым файлам
     if (thread_number == 0)
     {
         bool all_empty = 1;
-        double cand;
-        // находим вообще есть ли тут элементы и параллеьно ищем ошибки
+        double cand = 0.;
         for (int i = 0; i < threads_count; i++)
         {
-            if ((args + i)->o_status != STATUS::Ok)
+            if (args[i].o_status != STATUS::Ok)
             {
-                args->o_status == STATUS::Abort;
+                *args->g_status = args[i].o_status;
                 break;
             }
-            if ((args + i)->o_length != 0)
-                cand = (args + i)->o_min;
-            all_empty = all_empty && ((args + i)->o_length == 0);
+
+            if (args[i].o_length != 0)
+            {
+                if (all_empty || args[i].o_min < cand)
+                    cand = args[i].o_min;
+                all_empty = 0;
+            }
         }
 
-        if (!all_empty && args->o_status == STATUS::Ok)
-        {
+        if (!all_empty && *args->g_status == STATUS::Ok)
             for (int i = 0; i < threads_count; i++)
-                if ((args + i)->o_length != 0)
-                    cand = std::min(cand, (args + i)->o_min);
-
-            // с этого момента локальных минимум = глобальных минимум
-            for (int i = 0; i < threads_count; i++)
-                (args + i)->o_min = cand;
-        }
-
-        // подаем сигнал о выходе
-        if (args->o_status == STATUS::Abort)
-            for (int i = 1; i < threads_count; i++)
-                (args + i)->o_status = STATUS::Abort;
+                args[i].o_min = cand;
     }
 
     pthread_barrier_wait(barrier);
-    if (args->o_status == STATUS::Abort)
+    if (*args->g_status != STATUS::Ok)
         return 0;
 
     // заново обходим файл и теперь считаем результат
@@ -161,10 +147,12 @@ void* thread_function(void* _args)
             if (value < args->o_min / 2.)
                 args->local_result++;
         }
-        std::fclose(file);
-        if (scan_status != EOF)
+        if (scan_status != EOF || std::ferror(file))
             args->o_status = STATUS::ErrorReadData;
+        std::fclose(file);
     }
+
+    pthread_barrier_wait(barrier);
 
     // теперь используем мьютекс для заполнения результата
     if (thread_number != 0)
@@ -172,6 +160,15 @@ void* thread_function(void* _args)
         pthread_mutex_lock(&gate->mutex);
             (args - thread_number)->local_result += args->local_result;
         pthread_mutex_unlock(&gate->mutex);
+    }
+    else // нулевой проверяет на ошибки (вдруг что-то случилось с файлом)
+    {
+        for (int i = 0; i < threads_count; i++)
+            if (args[i].o_status != STATUS::Ok)
+            {
+                *args->g_status = args[i].o_status;
+                break;
+            }
     }
 
     return 0;
@@ -182,7 +179,7 @@ int main(int argc, char** argv)
     int threads_count          = 0;
     pthread_t* threads         = 0;
     Args* args                 = 0;
-    int result                 = 0;
+    STATUS status              = STATUS::Ok;
     pthread_barrier_t barrier;
     Gate gate;
 
@@ -226,7 +223,7 @@ int main(int argc, char** argv)
         args[i].o_thread_number = i;
         args[i].o_file_name     = argv[i + 1];
         args[i].g_barrier       = &barrier;
-        args[i].g_result        = &result;
+        args[i].g_status        = &status;
         args[i].g_gate          = &gate;
     }
 
@@ -267,8 +264,10 @@ int main(int argc, char** argv)
     for (int i = 1; i < threads_count; i++)
         pthread_join(*(threads + i), 0);
 
-    // можно явно вывести, так как подсчет результата считается в функции тредов постепенно
-    std::fprintf(stdout, "%d\n", result);
+    if (status == STATUS::Ok)
+        std::fprintf(stdout, "%d\n", args[0].local_result);
+    else
+        std::fprintf(stdout, "Error: something wrong\n");
 
     // с уважением выходим из программы
     pthread_barrier_destroy(&barrier);

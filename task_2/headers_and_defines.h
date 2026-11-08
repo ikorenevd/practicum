@@ -11,6 +11,6 @@
 // стандартные хедеры
 #include <new>
 #include <cstdio>
-#include <algorithm>
+#include <cmath>
 
 #endif
