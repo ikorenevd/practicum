@@ -10,6 +10,13 @@ class Args
         char* o_file_name = 0;
         int o_count = 0;
         bool o_is_okay = 0;
+
+        Args()                       = default;
+        ~Args()                      = default;
+        Args(const Args&)            = delete;
+        Args(Args&&)                 = delete;
+        Args& operator=(const Args&) = delete;
+        Args& operator=(Args&&)      = delete;
 };
 
 
