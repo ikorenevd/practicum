@@ -69,3 +69,6 @@ Testing/
 # ебучий macos и все такое
 .DS_Store
 *.dSYM
+
+# zip
+*.zip
