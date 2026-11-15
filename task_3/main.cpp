@@ -1,0 +1,378 @@
+#include "./headers_and_defines.h"
+
+enum STATUS
+{
+    EmptySeq      =  2,
+    Finished      =  1,
+    Ok            =  0,
+    ErrorOpenFile = -1,
+    ErrorReadData = -2
+};
+
+struct Gate
+{
+    public:
+        pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+        bool everything_started = 0;
+};
+
+bool is_equal(double a, double b)
+{
+    return ((std::abs(a - b) < MACHINE_EPS * std::max(std::fabs(a), std::fabs(b))) ? 1 : 0);
+}
+
+bool is_fibb(double prev, double curr, double next)
+{
+    return is_equal(prev + curr, next);
+}
+
+class Args
+{
+    public:
+        int g_threads_count = 0;
+        int o_thread_number = 0;
+
+        char* o_file_name = 0;
+
+        std::size_t o_length = 0;  // количество элементов в последовательности, написанных в этом файле
+        
+        double o_sum = 0;
+        std::size_t o_fibb_amount = 0;
+        std::size_t o_result = 0; // число элементов последовательности в файле, больших арифм. среднего
+
+        double* g_average = 0;
+
+        pthread_barrier_t* g_barrier = 0;
+        STATUS* g_status = 0; // общая ошибка
+
+        Gate* g_gate = 0; // нужно для входа в сами потоки, чтобы не было проблем с выходом и отчищением памяти
+        STATUS o_status = STATUS::Ok;
+    public:
+        Args()                       = default;
+        ~Args()                      = default;
+        Args(const Args&)            = delete;
+        Args(Args&&)                 = delete;
+        Args& operator=(const Args&) = delete;
+        Args& operator=(Args&&)      = delete;
+};
+
+void* thread_function(void* _args)
+{
+    Args* args = (Args*)_args;
+    Gate* gate = args->g_gate;
+    bool is_others_okay = 0;
+    pthread_barrier_t* barrier = args->g_barrier;
+    char* file_name = args->o_file_name;
+    std::size_t& length = args->o_length;
+    int thread_number = args->o_thread_number;
+    int threads_count = args->g_threads_count;
+
+    // ждем пока остальные потоки запустяться
+    pthread_mutex_lock(&gate->mutex);
+    is_others_okay = gate->everything_started;
+    pthread_mutex_unlock(&gate->mutex);
+
+    // проверяем это
+    if (!is_others_okay)
+        return 0;
+
+    // далее считаем, что успешно зашли
+    
+    // открывем и проверяем
+    FILE* file = std::fopen(file_name, "r");
+    if (file == 0)
+    {
+        args->o_status = STATUS::ErrorOpenFile;
+    }
+    else
+    {
+        // находим длину подпоследовательности, лежащей в файле
+        double value;
+        int scan_status;
+
+        while ((scan_status = std::fscanf(file, "%lf", &value)) == 1)
+        {
+            if (std::isinf(value) || std::isnan(value))
+            {
+                args->o_status = STATUS::ErrorReadData;
+                break;
+            }
+
+            length++;
+        }
+
+        if (scan_status != EOF || std::ferror(file))
+            args->o_status = STATUS::ErrorReadData;
+
+        std::fclose(file);
+    }
+
+    pthread_barrier_wait(barrier);
+
+    // Поток 0 проверяет на ошибки все потоки
+    if (thread_number == 0)
+        for (int i = 0; i < threads_count; i++)
+            if (args[i].o_status != STATUS::Ok)
+            {
+                *args->g_status = args[i].o_status;
+                break;
+            }
+
+    // ждем пока первый поток проверить ошибки и сообщит всем остальным потокам
+    pthread_barrier_wait(barrier);
+
+    // если что-то пошло не так, то выходим
+    if (*args->g_status != STATUS::Ok)
+        return 0;
+
+    // заново обходим файл и теперь считаем число последовательных элементов послед. Фиббоначи и их сумму
+    file = std::fopen(file_name, "r");
+    if (file == 0)
+        args->o_status = STATUS::ErrorOpenFile;
+    else if (file != 0 && args->o_length > 2)
+    {
+        bool cont = 0;
+        double prev, curr, next;
+        int scan_status;
+
+        scan_status = std::fscanf(file, "%lf", &prev) == 1;
+        if (scan_status == 1)
+            scan_status = std::fscanf(file, "%lf", &curr);
+
+        if (scan_status == 1)
+            while ((scan_status = std::fscanf(file, "%lf", &next)) == 1)
+            {
+                if (std::isinf(prev) || std::isnan(prev))
+                {
+                    args->o_status = STATUS::ErrorReadData;
+                    break;
+                }
+
+
+                if (is_fibb(prev, curr, next))
+                {
+                    args->o_fibb_amount++;
+                    
+                    if (!cont)
+                    {
+                        args->o_sum += prev;
+                        args->o_sum += curr;
+                    }
+
+                    args->o_sum += next;
+
+                    cont = 1;
+                }
+                else
+                    cont = 0;
+            }
+
+        if (scan_status != EOF || std::ferror(file))
+            args->o_status = STATUS::ErrorReadData;
+
+        std::fclose(file);
+    }
+
+    pthread_barrier_wait(barrier);
+
+    // теперь используем мьютекс для заполнения результата
+    if (thread_number != 0)
+    {
+        pthread_mutex_lock(&gate->mutex);
+            (args - thread_number)->o_sum += args->o_sum;
+            (args - thread_number)->o_fibb_amount += args->o_fibb_amount;
+        pthread_mutex_unlock(&gate->mutex);
+    }
+    else // нулевой проверяет на ошибки (вдруг что-то случилось с файлом)
+    {
+        for (int i = 0; i < threads_count; i++)
+            if (args[i].o_status != STATUS::Ok)
+            {
+                *args->g_status = args[i].o_status;
+                break;
+            }
+    }
+
+    // считаем среднее элементов Фиббоначи
+    pthread_barrier_wait(barrier);
+
+    if (thread_number == 0)
+    {
+        for (int i = 1; i < threads_count; i++)
+        {
+            args[0].o_sum         += args[i].o_sum;
+            args[0].o_fibb_amount += args[i].o_fibb_amount;
+        }
+     
+        if (args[0].o_fibb_amount != 0)
+            *args[0].g_average = args[0].o_sum / args[0].o_fibb_amount;
+        else
+            *args[0].g_status = STATUS::EmptySeq; // если все файлы пустые
+    }
+
+    pthread_barrier_wait(barrier);
+
+    // сразу выходим в случае пустых файлов
+    if (*(args - thread_number)->g_status == STATUS::EmptySeq)
+        return 0;
+
+    // нужно опять открыть файл и посчитать число нужных элементов
+    // опять открываем файл и проверяем
+    file = 0;
+    file = std::fopen(file_name, "r");
+    if (file == 0)
+        args[0].o_status = STATUS::ErrorOpenFile;
+    else
+    {
+        double value;
+        int scan_status;
+
+        while ((scan_status = std::fscanf(file, "%lf", &value)) == 1)
+        {
+            if (std::isinf(value) || std::isnan(value))
+            {
+                args->o_status = STATUS::ErrorReadData;
+                break;
+            }
+
+            if (value > *args->g_average)
+                args->o_result++;
+        }
+
+        if (scan_status != EOF || std::ferror(file))
+            args->o_status = STATUS::ErrorReadData;
+
+        std::fclose(file);
+    }
+
+    pthread_barrier_wait(barrier);
+
+    // теперь используем мьютекс для заполнения результата
+    if (thread_number != 0)
+    {
+        pthread_mutex_lock(&gate->mutex);
+            (args - thread_number)->o_result += args->o_result;
+        pthread_mutex_unlock(&gate->mutex);
+    }
+    else // нулевой проверяет на ошибки (вдруг что-то случилось с файлом)
+    {
+        for (int i = 0; i < threads_count; i++)
+            if (args[i].o_status != STATUS::Ok)
+            {
+                *args->g_status = args[i].o_status;
+                break;
+            }
+    }
+    
+
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    int threads_count          = 0;
+    pthread_t* threads         = 0;
+    Args* args                 = 0;
+    STATUS status              = STATUS::Ok;
+    pthread_barrier_t barrier;
+    Gate gate;
+    double global_average = 0.;
+
+    if (argc == 1)
+    {
+        std::fprintf(stdout, "%d\n", 0);
+        return 0;
+    }
+
+    threads_count = argc - 1; // один файл - один поток, это всегда > 0
+
+    // аллоцируем память
+    try
+    {
+        threads = new pthread_t[threads_count];
+        args = new Args[threads_count];
+    }
+    catch (const std::bad_alloc&)
+    {
+        if (threads)
+            delete[] threads;
+        if (args)
+            delete[] args;
+        std::fprintf(stderr, "Error: cannot allocate memory for threads or args\n");
+        return 1;
+    }
+
+    // инициализируем барьер
+    if (pthread_barrier_init(&barrier, 0, threads_count) != 0)
+    {
+        delete[] threads;
+        delete[] args;
+        std::fprintf(stderr, "Error: couldn't init barrier\n");
+        return 1;
+    }
+
+    // инициализируем аргументы
+    for (int i = 0; i < threads_count; i++)
+    {
+        args[i].g_threads_count = threads_count;
+        args[i].o_thread_number = i;
+        args[i].o_file_name     = argv[i + 1];
+        args[i].g_barrier       = &barrier;
+        args[i].g_status        = &status;
+        args[i].g_gate          = &gate;
+        args[i].g_average       = &global_average;
+    }
+
+    pthread_mutex_lock(&gate.mutex);
+    // запускаем потоки
+    bool is_okay = 1; // при = 0 будет неправильно работать в случае одного потока, так как нечего запускать и все и так хорошо
+    int thread_num;
+    for (thread_num = 1; thread_num < threads_count; thread_num++)
+    {
+        is_okay = (pthread_create(threads + thread_num, 0, thread_function, args + thread_num) == 0);
+        if (!is_okay)
+            break;
+    }
+    gate.everything_started = is_okay;
+    pthread_mutex_unlock(&gate.mutex);
+
+    if (is_okay) // успешно запустились все потоки
+    {
+        thread_function(args + 0);
+    }
+    else
+    {
+        std::fprintf(stderr, "Error: couldn't start all threads\n");
+
+        for (int t = 1; t < thread_num; t++)
+            pthread_join(*(threads + t), 0);
+
+        pthread_barrier_destroy(&barrier);
+        pthread_mutex_destroy(&gate.mutex);
+
+        delete[] args;
+        delete[] threads;
+
+        return 1;
+    }
+
+    // ждем окончания работы всех потоков
+    for (int i = 1; i < threads_count; i++)
+        pthread_join(*(threads + i), 0);
+
+    if (status == STATUS::Finished)
+        std::fprintf(stdout, "%d\n", args[0].o_result);
+    else if (status == STATUS::EmptySeq)
+        std::fprintf(stdout, "%d\n", 0);
+    else
+        std::fprintf(stdout, "Error: something wrong\n");
+
+    // с уважением выходим из программы
+    pthread_barrier_destroy(&barrier);
+    pthread_mutex_destroy(&gate.mutex);
+
+    delete[] args;
+    delete[] threads;
+
+    return 0;
+}
