@@ -141,53 +141,111 @@ void* thread_function(void* _args)
     file = std::fopen(file_name, "r");
     if (file == 0)
         args->o_status = STATUS::ErrorOpenFile;
-    else if (file != 0)
+    else
     {
-        int counted = 0; // число уже учтенных элементов в начале тройки
-        double prev, curr, next;
-        int scan_status;
+        double before[2], 
+               after[2];
+        std::size_t before_count = 0, 
+                    after_count = 0;
 
-        scan_status = std::fscanf(file, "%lf", &prev) == 1;
-        if (scan_status == 1)
-            scan_status = std::fscanf(file, "%lf", &curr);
+        // для проверки стыков ищем до двух чисел с каждой стороны файла
+        if (length > 0)
+        {
+            Args* all_args = args - thread_number;
 
-        if (scan_status == 1)
-            while ((scan_status = std::fscanf(file, "%lf", &next)) == 1)
+            // это подпоследовательности находятся слева
+            for (int t = thread_number - 1; t >= 0 && before_count < 2; t--)
             {
-                if (std::isinf(prev) || std::isnan(prev))
+                Args& neighbor = all_args[t];
+
+                // скипаем пустые файлы
+                if (neighbor.o_length == 0)
+                    continue;
+
+                before[before_count] = neighbor.o_last[0];
+                before_count++;
+
+                if (before_count < 2 && neighbor.o_length > 1)
                 {
-                    args->o_status = STATUS::ErrorReadData;
-                    break;
+                    before[before_count] = neighbor.o_last[1];
+                    before_count++;
                 }
-
-
-                if (is_fibb(prev, curr, next))
-                {
-                    if (counted == 0)
-                    {
-                        args->o_sum += prev;
-                        args->o_fibb_amount++;
-                    }
-
-                    if (counted < 2)
-                    {
-                        args->o_sum += curr;
-                        args->o_fibb_amount++;
-                    }
-
-                    args->o_fibb_amount++;
-                    args->o_sum += next;
-
-                    counted = 2;
-                }
-                else if (counted > 0)
-                    counted--;
-
-                prev = curr;
-                curr = next;
             }
 
-        if (scan_status != EOF || std::ferror(file))
+            // эти подпоследовательности находятся српва
+            for (int t = thread_number + 1; t < threads_count && after_count < 2; t++)
+            {
+                Args& neighbor = all_args[t];
+
+                // скипаем пустые файлы
+                if (neighbor.o_length == 0)
+                    continue;
+
+                after[after_count] = neighbor.o_first[0];
+                after_count++;
+
+                if (after_count < 2 && neighbor.o_length > 1)
+                {
+                    after[after_count] = neighbor.o_first[1];
+                    after_count++;
+                }
+            }
+        }
+
+        int counted = 0; // число уже учтенных элементов в начале тройки
+        double prev = 0, curr = 0, next;
+        std::size_t file_end = before_count + length;
+
+        for (std::size_t i = 0; i < file_end + after_count; i++)
+        {
+            // окуда берем след. элемент
+            if (i < before_count)
+                next = before[before_count - i - 1];
+            else if (i >= file_end)
+                next = after[i - file_end];
+            else if (std::fscanf(file, "%lf", &next) != 1 || !std::isfinite(next))
+            {
+                args->o_status = STATUS::ErrorReadData;
+                break;
+            }
+
+            // i >= 2 значит, что минимально необходимое для сравнения число элементов
+            if (i >= 2 && is_fibb(prev, curr, next))
+            {
+                if (counted == 0
+                 && i - 2 >= before_count
+                 && i - 2 < file_end)
+                {
+                    args->o_sum += prev;
+                    args->o_fibb_amount++;
+                }
+
+                if (counted < 2
+                 && i - 1 >= before_count
+                 && i - 1 < file_end)
+                {
+                    args->o_sum += curr;
+                    args->o_fibb_amount++;
+                }
+
+                if (i >= before_count
+                 && i < file_end)
+                {
+                    args->o_fibb_amount++;
+                    args->o_sum += next;
+                }
+
+                counted = 2;
+            }
+            else if (counted > 0)
+                counted--;
+
+            prev = curr;
+            curr = next;
+        }
+
+        if (args->o_status == STATUS::Ok
+        && (std::fscanf(file, "%lf", &next) != EOF || std::ferror(file)))
             args->o_status = STATUS::ErrorReadData;
 
         std::fclose(file);
@@ -207,7 +265,7 @@ void* thread_function(void* _args)
     // считаем среднее элементов Фиббоначи
     pthread_barrier_wait(barrier);
 
-    if (thread_number == 0)
+    if (thread_number == 0 && *args->g_status == STATUS::Ok)
     {
         for (int i = 1; i < threads_count; i++)
         {
@@ -223,8 +281,8 @@ void* thread_function(void* _args)
 
     pthread_barrier_wait(barrier);
 
-    // сразу выходим в случае пустых файлов
-    if (*args->g_status == STATUS::EmptySeq)
+    // выходим при ошибке или если троек не найдено
+    if (*args->g_status != STATUS::Ok)
         return 0;
 
     // нужно опять открыть файл и посчитать число нужных элементов
