@@ -18,13 +18,17 @@ struct Gate
 
 bool is_equal(double a, double b)
 {
-    return ((std::abs(a - b) < MACHINE_EPS * std::max(std::fabs(a), std::fabs(b))) ? 1 : 0);
+    if (!std::isfinite(a) || !std::isfinite(b))
+        return 0;
+
+    return ((std::abs(a - b) <= MACHINE_EPS * std::max(std::fabs(a), std::fabs(b))) ? 1 : 0);
 }
 
 bool is_fibb(double prev, double curr, double next)
 {
     return is_equal(prev + curr, next);
 }
+
 
 class Args
 {
@@ -35,6 +39,8 @@ class Args
         char* o_file_name = 0;
 
         std::size_t o_length = 0;  // количество элементов в последовательности, написанных в этом файле
+        double o_first[2] = {};
+        double o_last[2] = {};  // последнее число хранится первым
         
         double o_sum = 0;
         std::size_t o_fibb_amount = 0;
@@ -98,6 +104,12 @@ void* thread_function(void* _args)
                 break;
             }
 
+            // заполняем крайние элементы подпоследовательности
+            if (length < 2)
+                args->o_first[length] = value;
+
+            args->o_last[1] = args->o_last[0];
+            args->o_last[0] = value;
             length++;
         }
 
@@ -129,7 +141,7 @@ void* thread_function(void* _args)
     file = std::fopen(file_name, "r");
     if (file == 0)
         args->o_status = STATUS::ErrorOpenFile;
-    else if (file != 0 && args->o_length > 2)
+    else if (file != 0)
     {
         bool cont = 0;
         double prev, curr, next;
@@ -150,21 +162,24 @@ void* thread_function(void* _args)
 
 
                 if (is_fibb(prev, curr, next))
-                {
-                    args->o_fibb_amount++;
-                    
+                {                    
                     if (!cont)
                     {
                         args->o_sum += prev;
                         args->o_sum += curr;
+                        args->o_fibb_amount += 2;
                     }
-
+                    
+                    args->o_fibb_amount++;
                     args->o_sum += next;
 
                     cont = 1;
                 }
                 else
                     cont = 0;
+
+                prev = curr;
+                curr = next;
             }
 
         if (scan_status != EOF || std::ferror(file))
@@ -175,23 +190,14 @@ void* thread_function(void* _args)
 
     pthread_barrier_wait(barrier);
 
-    // теперь используем мьютекс для заполнения результата
-    if (thread_number != 0)
-    {
-        pthread_mutex_lock(&gate->mutex);
-            (args - thread_number)->o_sum += args->o_sum;
-            (args - thread_number)->o_fibb_amount += args->o_fibb_amount;
-        pthread_mutex_unlock(&gate->mutex);
-    }
-    else // нулевой проверяет на ошибки (вдруг что-то случилось с файлом)
-    {
+    // основной поток (0) проверяет ошибки повторного чтения
+    if (thread_number == 0)
         for (int i = 0; i < threads_count; i++)
             if (args[i].o_status != STATUS::Ok)
             {
                 *args->g_status = args[i].o_status;
                 break;
             }
-    }
 
     // считаем среднее элементов Фиббоначи
     pthread_barrier_wait(barrier);
@@ -207,13 +213,13 @@ void* thread_function(void* _args)
         if (args[0].o_fibb_amount != 0)
             *args[0].g_average = args[0].o_sum / args[0].o_fibb_amount;
         else
-            *args[0].g_status = STATUS::EmptySeq; // если все файлы пустые
+            *args[0].g_status = STATUS::EmptySeq; // если отстутсвуют элементы фиббоначи
     }
 
     pthread_barrier_wait(barrier);
 
     // сразу выходим в случае пустых файлов
-    if (*(args - thread_number)->g_status == STATUS::EmptySeq)
+    if (*args->g_status == STATUS::EmptySeq)
         return 0;
 
     // нужно опять открыть файл и посчитать число нужных элементов
@@ -221,7 +227,7 @@ void* thread_function(void* _args)
     file = 0;
     file = std::fopen(file_name, "r");
     if (file == 0)
-        args[0].o_status = STATUS::ErrorOpenFile;
+        args->o_status = STATUS::ErrorOpenFile;
     else
     {
         double value;
@@ -262,8 +268,10 @@ void* thread_function(void* _args)
                 *args->g_status = args[i].o_status;
                 break;
             }
+
+        if (*args->g_status == STATUS::Ok)
+            *args->g_status = STATUS::Finished;
     }
-    
 
     return 0;
 }
@@ -361,7 +369,7 @@ int main(int argc, char** argv)
         pthread_join(*(threads + i), 0);
 
     if (status == STATUS::Finished)
-        std::fprintf(stdout, "%d\n", args[0].o_result);
+        std::fprintf(stdout, "%zu\n", args[0].o_result);
     else if (status == STATUS::EmptySeq)
         std::fprintf(stdout, "%d\n", 0);
     else
