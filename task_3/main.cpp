@@ -143,7 +143,7 @@ void* thread_function(void* _args)
         args->o_status = STATUS::ErrorOpenFile;
     else if (file != 0)
     {
-        bool cont = 0;
+        int counted = 0; // число уже учтенных элементов в начале тройки
         double prev, curr, next;
         int scan_status;
 
@@ -162,21 +162,26 @@ void* thread_function(void* _args)
 
 
                 if (is_fibb(prev, curr, next))
-                {                    
-                    if (!cont)
+                {
+                    if (counted == 0)
                     {
                         args->o_sum += prev;
-                        args->o_sum += curr;
-                        args->o_fibb_amount += 2;
+                        args->o_fibb_amount++;
                     }
-                    
+
+                    if (counted < 2)
+                    {
+                        args->o_sum += curr;
+                        args->o_fibb_amount++;
+                    }
+
                     args->o_fibb_amount++;
                     args->o_sum += next;
 
-                    cont = 1;
+                    counted = 2;
                 }
-                else
-                    cont = 0;
+                else if (counted > 0)
+                    counted--;
 
                 prev = curr;
                 curr = next;
