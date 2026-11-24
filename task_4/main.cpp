@@ -2,11 +2,12 @@
 
 enum STATUS
 {
-    EmptySeq      =  2,
-    Finished      =  1,
-    Ok            =  0,
-    ErrorOpenFile = -1,
-    ErrorReadData = -2
+    Ok             = 0,
+    ErrorOpenFile  = 1,
+    ErrorReadData  = 2,
+    ErrorArguments = 3,
+    ErrorResources = 4,
+    ErrorClock     = 5
 };
 
 struct Gate
@@ -14,15 +15,12 @@ struct Gate
     public:
         pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
         bool everything_started = 0;
+        pthread_cond_t read_turn = PTHREAD_COND_INITIALIZER;
+        int next_reader = 0;
+        FILE* file = 0;
+        int read_count = 0;
+        double left = 0.; // исходный сосед слева для следующего участка
 };
-
-bool is_equal(double a, double b)
-{
-    if (!std::isfinite(a) || !std::isfinite(b))
-        return 0;
-
-    return ((std::abs(a - b) <= MACHINE_EPS * std::max(std::fabs(a), std::fabs(b))) ? 1 : 0);
-}
 
 class Args
 {
@@ -36,9 +34,13 @@ class Args
         int     g_array_length = 0;
 
         int o_start = 0;
-        int o_end = 0;
+        int o_end   = 0;
 
         double g_neighbours[3]; // 0 - элемент слева, 1,2 - два элемента справа
+
+        int o_changed = 0;
+        int o_result  = 0; // общий ответ
+        double o_cpu_time = 0.;
 
         pthread_barrier_t* g_barrier = 0;
         STATUS* g_status = 0; // общая ошибка
@@ -54,100 +56,137 @@ class Args
         Args& operator=(Args&&)      = delete;
 };
 
+STATUS read_array_part(Args* args)
+{
+    Gate* gate = args->g_gate;
+    double* array = args->g_array;
+    int start = args->o_start;
+    int end   = args->o_end;
+
+    if (args->o_thread_number == 0)
+    {
+        gate->file = std::fopen(args->g_file_name, "r");
+        if (gate->file == 0)
+            return STATUS::ErrorOpenFile;
+    }
+
+    int read_end = std::min(end + 2, args->g_array_length);
+    for (; gate->read_count < read_end; gate->read_count++)
+    {
+        double* value = array + gate->read_count;
+        if (std::fscanf(gate->file, "%lf", value) != 1 || !std::isfinite(*value))
+            return STATUS::ErrorReadData;
+    }
+
+    if (start < end)
+    {
+        args->g_neighbours[0] = (start == 1 ? array[0] : gate->left);
+        args->g_neighbours[1] = array[end];
+        args->g_neighbours[2] = array[end + 1];
+        gate->left = array[end - 1];
+    }
+
+    if (args->o_thread_number == args->g_threads_count - 1)
+    {
+        char extra;
+        if (std::fscanf(gate->file, " %c", &extra) != EOF || std::ferror(gate->file))
+            return STATUS::ErrorReadData;
+    }
+    return STATUS::Ok;
+}
+
+int change_array(Args* args)
+{
+    double* array = args->g_array;
+    int start = args->o_start;
+    int end   = args->o_end;
+    int threads_count = args->g_threads_count;
+    pthread_barrier_t* barrier = args->g_barrier;
+
+    std::fprintf(stderr, "%d\n", args->o_thread_number);
+
+    args->o_changed = 0;
+    if (args->o_status == STATUS::Ok && start < end)
+    {
+        double prev = args->g_neighbours[0];
+        double curr = array[start];
+        double next = args->g_neighbours[1];
+        if (start + 1 < end)
+            next = array[start + 1];
+
+        for (int i = start; i < end; i++)
+        {
+            double after;
+            if (i + 2 < end)
+                after = array[i + 2];
+            else if (i + 2 == end)
+                after = args->g_neighbours[1];
+            else
+                after = args->g_neighbours[2];
+
+            double value = (prev + curr + next + after) / 4.;
+            if (!std::isfinite(value))
+                value = prev / 4. + curr / 4. + next / 4. + after / 4.;
+            if (value < curr || value > curr)
+                args->o_changed++;
+
+            array[i] = value;
+
+            // сдвигаем
+            prev = curr;
+            curr = next;
+            next = after;
+        }
+    }
+
+    pthread_barrier_wait(barrier);
+
+    if (*args->g_status != STATUS::Ok)
+        return 0;
+
+    // нулевой поток суммирует количество изменений
+    if (args->o_thread_number == 0)
+        for (int i = 1; i < threads_count; i++)
+            args[0].o_changed += args[i].o_changed;
+
+    pthread_barrier_wait(barrier);
+    return (args - args->o_thread_number)->o_changed;
+}
+
 void* thread_function(void* _args)
 {
     Args* args = (Args*)_args;
     Gate* gate = args->g_gate;
-    bool is_others_okay = 0;
-    pthread_barrier_t* barrier = args->g_barrier;
     int thread_number = args->o_thread_number;
-    int threads_count = args->g_threads_count;
+    timespec begin, finish;
+    int clock_status = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &begin);
 
-    int length = args->g_array_length;
-    double* array = args->g_array;
-    
-    int start = args->o_start;
-    int end   = args->o_end;
-
-
-    // ждем пока остальные потоки запустяться
     pthread_mutex_lock(&gate->mutex);
-    is_others_okay = gate->everything_started;
-    pthread_mutex_unlock(&gate->mutex);
-
-    // проверяем это
-    if (!is_others_okay)
-        return 0;
-
-
-    pthread_barrier_wait(barrier);
-
-    // Поток 0 проверяет на ошибки все потоки
-    if (thread_number == 0)
-        for (int i = 0; i < threads_count; i++)
-            if (args[i].o_status != STATUS::Ok)
-            {
-                *args->g_status = args[i].o_status;
-                break;
-            }
-
-    // ждем пока первый поток проверить ошибки и сообщит всем остальным потокам
-    pthread_barrier_wait(barrier);
-
-    // если что-то пошло не так, то выходим
-    if (*args->g_status != STATUS::Ok)
-        return 0;
-
-    pthread_barrier_wait(barrier);
-
-    // нулевой поток будет заниматься считыванием файла
-    if (thread_number == 0)
+    if (!gate->everything_started)
     {
-        FILE* fi = std::fopen(args->g_file_name, "r");
-        if (fi != 0)
-        {
-            for (int i = 0; i < length; i++)
-            {
-                double* value = array + i;
-                if (std::fscanf(fi, "%lf", value) != 1 || std::isnan(*value) || std::isinf(*value))
-                {
-                    std::fclose(fi);
-                    *args->g_status = STATUS::ErrorReadData;
-                    break;
-                }
-            }
-
-            char extra;
-            bool valid = std::fscanf(fi, " %c", &extra) == EOF && !std::ferror(fi);
-            std::fclose(fi);
-            
-            if (!valid)
-                *args->g_status = STATUS::ErrorReadData;
-        }
-        else
-            *args->g_status = STATUS::ErrorOpenFile;
+        pthread_mutex_unlock(&gate->mutex);
+        return 0;
     }
 
-    pthread_barrier_wait(barrier);
+    // по одиночку заходим и считаем часть файла
+    while (gate->next_reader != thread_number)
+        pthread_cond_wait(&gate->read_turn, &gate->mutex);
 
-    if (*args->g_status != STATUS::Ok)
-        return 0;
+    if (*args->g_status == STATUS::Ok)
+        *args->g_status = read_array_part(args);
+    args->o_status = *args->g_status;
 
-    pthread_barrier_wait(barrier);
-
-    // todo: убрать отладочный вывод
-    // каждый поток выводит свою часть массива(пока через мьютекс)
-    pthread_mutex_lock(&gate->mutex);
-    std::fprintf(stdout, "thread = %d\n", thread_number);
-    for (int i = start; i < end; i++)
-    {
-        std::fprintf(stdout, "%6.3lf ", array[i]);
-    }
-    std::fprintf(stdout, "\n");
+    gate->next_reader++;
+    pthread_cond_broadcast(&gate->read_turn);
     pthread_mutex_unlock(&gate->mutex);
 
+    args->o_result = change_array(args);
+    if (clock_status == 0 && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &finish) == 0)
+        args->o_cpu_time = (finish.tv_sec - begin.tv_sec) + (finish.tv_nsec - begin.tv_nsec) * 1e-9;
+    else
+        args->o_status = STATUS::ErrorClock;
 
-    return 0;
+    return &args->o_result;
 }
 
 int main(int argc, char** argv)
@@ -165,20 +204,20 @@ int main(int argc, char** argv)
     if (argc != 4)
     {
         std::fprintf(stderr, "Usage: %s p n filename\n", argv[0]);
-        return 0;
+        return STATUS::ErrorArguments;
     }
 
     if (!((std::sscanf(argv[1], "%d", &threads_count) == 1)
        && (std::sscanf(argv[2], "%d", &array_length) == 1)))
     {
         std::fprintf(stderr, "Error: couldn't read arguments\n");
-        return -1;
+        return STATUS::ErrorArguments;
     }
 
-    if (threads_count < 0 || array_length <= 0)
+    if (threads_count <= 0 || array_length <= 0)
     {
-        std::fprintf(stderr, "Error: wrong arguments\n");
-        return -1;
+        std::fprintf(stderr, "Error: p and n must be positive integers\n");
+        return STATUS::ErrorArguments;
     }
 
     // аллоцируем память
@@ -197,7 +236,7 @@ int main(int argc, char** argv)
         if (array)
             delete[] array;
         std::fprintf(stderr, "Error: cannot allocate memory for threads or args\n");
-        return 1;
+        return STATUS::ErrorResources;
     }
 
     // инициализируем барьер
@@ -207,8 +246,13 @@ int main(int argc, char** argv)
         delete[] args;
         delete[] array;
         std::fprintf(stderr, "Error: couldn't init barrier\n");
-        return 1;
+        return STATUS::ErrorResources;
     }
+
+    int count = (array_length > 3 ? array_length - 3 : 0);
+    int base = count / threads_count;
+    int remainder = count % threads_count;
+    int start = 1;
 
     // инициализируем аргументы
     for (int i = 0; i < threads_count; i++)
@@ -223,10 +267,9 @@ int main(int argc, char** argv)
         args[i].g_array         = array;
         args[i].g_array_length  = array_length;
 
-        int count = (array_length > 3 ? array_length - 3 : 0);
-
-        args[i].o_start = (count * i) / threads_count;
-        args[i].o_end  = (count * (i + 1)) / threads_count;
+        args[i].o_start = start;
+        start += base + (i < remainder ? 1 : 0);
+        args[i].o_end = start;
     }
 
     pthread_mutex_lock(&gate.mutex);
@@ -254,35 +297,63 @@ int main(int argc, char** argv)
             pthread_join(*(threads + t), 0);
 
         pthread_barrier_destroy(&barrier);
+        pthread_cond_destroy(&gate.read_turn);
         pthread_mutex_destroy(&gate.mutex);
 
         delete[] args;
         delete[] threads;
         delete[] array;
 
-        return 1;
+        return STATUS::ErrorResources;
     }
 
     // ждем окончания работы всех потоков
     for (int i = 1; i < threads_count; i++)
         pthread_join(*(threads + i), 0);
 
-    if (status == STATUS::Finished)
+    if (gate.file != 0)
+        std::fclose(gate.file);
+
+    if (status == STATUS::Ok)
     {
-        std::fprintf(stdout, "here should be result\n");
+        for (int i = 0; i < threads_count; i++)
+            if (args[i].o_status != STATUS::Ok)
+            {
+                status = args[i].o_status;
+                break;
+            }
     }
-    else if (status == STATUS::EmptySeq)
-        std::fprintf(stdout, "%d\n", 0);
+
+    if (status == STATUS::Ok)
+    {
+        std::fprintf(stdout, "RESULT %d:", threads_count);
+        for (int i = 0; i < array_length; i++)
+            std::fprintf(stdout, " %10.3lf", array[i]);
+        std::fprintf(stdout, "\nChanged: %d\n", args[0].o_result);
+
+        double total_time = 0.;
+        for (int i = 0; i < threads_count; i++)
+        {
+            std::fprintf(stdout, "Thread %d CPU time: %.9lf s\n", i, args[i].o_cpu_time);
+            total_time += args[i].o_cpu_time;
+        }
+        std::fprintf(stdout, "Total CPU time:    %.9lf s\n", total_time);
+    }
+    else if (status == STATUS::ErrorOpenFile)
+        std::fprintf(stderr, "Error: couldn't open file\n");
+    else if (status == STATUS::ErrorReadData)
+        std::fprintf(stderr, "Error: couldn't read array of %d finite numbers\n", array_length);
     else
-        std::fprintf(stdout, "Error: something wrong\n");
+        std::fprintf(stderr, "Error: couldn't measure thread CPU time\n");
 
     // с уважением выходим из программы
     pthread_barrier_destroy(&barrier);
+    pthread_cond_destroy(&gate.read_turn);
     pthread_mutex_destroy(&gate.mutex);
 
     delete[] args;
     delete[] threads;
     delete[] array;
 
-    return 0;
+    return status;
 }

@@ -15,5 +15,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cmath>
+#include <time.h>
 
 #endif
