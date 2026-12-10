@@ -19,7 +19,49 @@ struct Gate
         int next_reader = 0;
         FILE* file = 0;
         int read_count = 0;
-        double left = 0.; // исходный сосед слева для следующего участка
+};
+
+struct RunSum
+{
+    double total = 0.;
+    double correction = 0.;
+    int exponent = 0;
+
+    // Слагаемое равно value * 2^scale. Общий масштаб защищает сумму от переполнения.
+    void add(double value, int scale)
+    {
+        if (std::fpclassify(value) == FP_ZERO)
+            return;
+        if (std::fpclassify(total) == FP_ZERO || scale > exponent)
+        {
+            total = std::ldexp(total, exponent - scale);
+            correction = std::ldexp(correction, exponent - scale);
+            exponent = scale;
+        }
+        value = std::ldexp(value, scale - exponent);
+        double next = total + value;
+        if (std::fabs(total) >= std::fabs(value))
+            correction += (total - next) + value;
+        else
+            correction += (value - next) + total;
+        total = next;
+    }
+
+    double mean(int count) const
+    {
+        double quotient = total / count;
+        double remainder = std::fma(-quotient, count, total) + correction;
+        return std::ldexp(quotient + remainder / count, exponent);
+    }
+};
+
+struct Run
+{
+    int start = 0;
+    int end = 0;
+    RunSum sum;
+    double mean = 0.;
+    Run* first = 0; // первая часть общего участка
 };
 
 class Args
@@ -36,7 +78,7 @@ class Args
         int o_start = 0;
         int o_end   = 0;
 
-        double g_neighbours[3]; // 0 - элемент слева, 1,2 - два элемента справа
+        Run o_border[2]; // левый и правый участки, целый блок хранится только в левом
 
         int o_changed = 0;
         int o_result  = 0; // общий ответ
@@ -60,8 +102,7 @@ STATUS read_array_part(Args* args)
 {
     Gate* gate = args->g_gate;
     double* array = args->g_array;
-    int start = args->o_start;
-    int end   = args->o_end;
+    int end = args->o_end;
 
     if (args->o_thread_number == 0)
     {
@@ -70,20 +111,12 @@ STATUS read_array_part(Args* args)
             return STATUS::ErrorOpenFile;
     }
 
-    int read_end = std::min(end + 2, args->g_array_length);
+    int read_end = std::min(end + 1, args->g_array_length);
     for (; gate->read_count < read_end; gate->read_count++)
     {
         double* value = array + gate->read_count;
         if (std::fscanf(gate->file, "%lf", value) != 1 || !std::isfinite(*value))
             return STATUS::ErrorReadData;
-    }
-
-    if (start < end)
-    {
-        args->g_neighbours[0] = (start == 1 ? array[0] : gate->left);
-        args->g_neighbours[1] = array[end];
-        args->g_neighbours[2] = array[end + 1];
-        gate->left = array[end - 1];
     }
 
     if (args->o_thread_number == args->g_threads_count - 1)
@@ -95,54 +128,115 @@ STATUS read_array_part(Args* args)
     return STATUS::Ok;
 }
 
-int change_array(Args* args)
+bool is_geometric_mean(double left, double value, double right)
+{
+    int left_exp, right_exp;
+    double product = std::frexp(left, &left_exp) * std::frexp(right, &right_exp);
+    if (product < 0. || value < 0.)
+        return false;
+
+    // Извлекаем корень до восстановления масштаба произведения.
+    int exponent = left_exp + right_exp;
+    if (exponent % 2 != 0)
+    {
+        product *= 2.;
+        exponent--;
+    }
+    double root = std::ldexp(std::sqrt(product), exponent / 2);
+    return !(value < root || value > root);
+}
+
+int replace_run(double* array, int start, int end, double mean)
+{
+    int changed = 0;
+    for (int i = start; i < end; i++)
+    {
+        if (array[i] < mean || array[i] > mean)
+        {
+            array[i] = mean;
+            changed++;
+        }
+    }
+    return changed;
+}
+
+void find_runs(Args* args)
 {
     double* array = args->g_array;
-    int start = args->o_start;
-    int end   = args->o_end;
+    int end = args->o_end;
+    args->o_changed = 0;
+    args->o_border[0] = {};
+    args->o_border[1] = {};
+    for (int i = args->o_start; i < end; i++)
+    {
+        if (!is_geometric_mean(array[i - 1], array[i], array[i + 1]))
+            continue;
+
+        Run run;
+        run.start = i;
+        do
+        {
+            int exponent;
+            double value = std::frexp(array[i], &exponent);
+            run.sum.add(value, exponent);
+            i++;
+        } while (i < end && is_geometric_mean(array[i - 1], array[i], array[i + 1]));
+        run.end = i;
+
+        // Соседние потоки читают края блока. Их меняем только после барьера.
+        if (run.start == args->o_start)
+            args->o_border[0] = run;
+        else if (run.end == end)
+            args->o_border[1] = run;
+        else
+            args->o_changed += replace_run(array, run.start, run.end, run.sum.mean(run.end - run.start));
+
+        // Если i < end, это уже проверенный разделитель. Цикл продолжится с i + 1.
+    }
+}
+
+void merge_border_runs(Args* args, int threads_count)
+{
+    Run* first = 0;
+    int end = -1;
+    for (int i = 0; i < threads_count; i++)
+        for (Run& run : args[i].o_border)
+        {
+            if (run.start == run.end)
+                continue;
+            if (run.start != end)
+                first = &run;
+            else
+            {
+                first->sum.add(run.sum.total, run.sum.exponent);
+                first->sum.add(run.sum.correction, run.sum.exponent);
+            }
+            run.first = first;
+            end = run.end;
+            first->mean = first->sum.mean(end - first->start);
+        }
+}
+
+int change_array(Args* args)
+{
     int threads_count = args->g_threads_count;
     pthread_barrier_t* barrier = args->g_barrier;
 
-    std::fprintf(stderr, "%d\n", args->o_thread_number);
-
-    args->o_changed = 0;
-    if (args->o_status == STATUS::Ok && start < end)
-    {
-        double prev = args->g_neighbours[0];
-        double curr = array[start];
-        double next = args->g_neighbours[1];
-        if (start + 1 < end)
-            next = array[start + 1];
-
-        for (int i = start; i < end; i++)
-        {
-            double after;
-            if (i + 2 < end)
-                after = array[i + 2];
-            else if (i + 2 == end)
-                after = args->g_neighbours[1];
-            else
-                after = args->g_neighbours[2];
-
-            double value = (prev + curr + next + after) / 4.;
-            if (!std::isfinite(value))
-                value = prev / 4. + curr / 4. + next / 4. + after / 4.;
-            if (value < curr || value > curr)
-                args->o_changed++;
-
-            array[i] = value;
-
-            // сдвигаем
-            prev = curr;
-            curr = next;
-            next = after;
-        }
-    }
-
-    pthread_barrier_wait(barrier);
-
+    pthread_barrier_wait(barrier); // все потоки закончили чтение
     if (*args->g_status != STATUS::Ok)
         return 0;
+
+    find_runs(args);
+    pthread_barrier_wait(barrier);
+
+    if (args->o_thread_number == 0)
+        merge_border_runs(args, threads_count);
+    pthread_barrier_wait(barrier);
+
+    for (const Run& run : args->o_border)
+        if (run.first != 0)
+            args->o_changed += replace_run(args->g_array, run.start, run.end, run.first->mean);
+    pthread_barrier_wait(barrier);
 
     // нулевой поток суммирует количество изменений
     if (args->o_thread_number == 0)
@@ -249,7 +343,7 @@ int main(int argc, char** argv)
         return STATUS::ErrorResources;
     }
 
-    int count = (array_length > 3 ? array_length - 3 : 0);
+    int count = std::max(array_length - 2, 0);
     int base = count / threads_count;
     int remainder = count % threads_count;
     int start = 1;
