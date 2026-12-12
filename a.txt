@@ -1,0 +1,272 @@
+
+#include "./headers_and_defines.h"
+
+#define N 10000
+
+enum STATUS
+{
+    Finished = 1,
+    Ok = 0,
+    Error = -1
+};
+
+struct Block
+{
+    std::vector<unsigned long long> primes;
+    bool finished = 0;
+};
+
+struct Shared
+{
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+
+    unsigned long long n = 0;
+    unsigned long long limit = 0;
+
+    std::size_t next_block = 0;
+    std::size_t next_result = 0;
+    std::size_t blocks_count = 0;
+
+    unsigned long long counted = 0;
+    unsigned long long result = 0;
+
+    bool stop = 0;
+    bool everything_started = 0;
+
+    std::vector<Block> blocks;
+};
+
+struct Args
+{
+    int g_threads_count = 0;
+    int o_thread_number = 0;
+
+    Shared* g_shared = 0;
+};
+
+bool is_prime(unsigned long long number)
+{
+    if (number < 2)
+        return 0;
+
+    if (number == 2)
+        return 1;
+
+    if (number % 2 == 0)
+        return 0;
+
+    for (unsigned long long d = 3; d <= number / d; d += 2)
+        if (number % d == 0)
+            return 0;
+
+    return 1;
+}
+
+void* thread_function(void* _args)
+{
+    Args* args = (Args*)_args;
+    Shared* shared = args->g_shared;
+
+    // ждем пока основной поток запустит остальные потоки
+    pthread_mutex_lock(&shared->mutex);
+    bool is_others_okay = shared->everything_started;
+    pthread_mutex_unlock(&shared->mutex);
+
+    if (!is_others_okay)
+        return 0;
+
+    while (1)
+    {
+        std::size_t block_number;
+
+        // получаем следующий блок
+        pthread_mutex_lock(&shared->mutex);
+
+        if (shared->stop || shared->next_block >= shared->blocks_count)
+        {
+            pthread_mutex_unlock(&shared->mutex);
+            break;
+        }
+
+        block_number = shared->next_block++;
+
+        pthread_mutex_unlock(&shared->mutex);
+
+        unsigned long long first = 2 + (unsigned long long)block_number * N;
+        unsigned long long last = std::min(first + N, shared->limit + 1);
+
+        std::vector<unsigned long long> primes;
+
+        // считаем простые числа на своем участке
+        for (unsigned long long i = first; i < last; i++)
+            if (is_prime(i))
+                primes.push_back(i);
+
+        // записываем результат блока
+        pthread_mutex_lock(&shared->mutex);
+
+        shared->blocks[block_number].primes = std::move(primes);
+        shared->blocks[block_number].finished = 1;
+
+        // учитываем только последовательно завершенные блоки
+        while (shared->next_result < shared->blocks_count
+            && shared->blocks[shared->next_result].finished
+            && !shared->stop)
+        {
+            Block& block = shared->blocks[shared->next_result];
+
+            if (shared->counted + block.primes.size() >= shared->n)
+            {
+                std::size_t position =
+                    (std::size_t)(shared->n - shared->counted - 1);
+
+                shared->result = block.primes[position];
+                shared->stop = 1;
+                break;
+            }
+
+            shared->counted += block.primes.size();
+            shared->next_result++;
+        }
+
+        pthread_mutex_unlock(&shared->mutex);
+    }
+
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    int threads_count = 0;
+    pthread_t* threads = 0;
+    Args* args = 0;
+
+    Shared shared;
+
+    if (argc != 3)
+    {
+        std::fprintf(stderr, "Usage: ./a.out n threads_count\n");
+        return 1;
+    }
+
+    unsigned long long n = 0;
+    int scan_status = std::sscanf(argv[1], "%llu", &n);
+
+    if (scan_status != 1 || n == 0)
+    {
+        std::fprintf(stderr, "Error: incorrect n\n");
+        return 1;
+    }
+
+    scan_status = std::sscanf(argv[2], "%d", &threads_count);
+
+    if (scan_status != 1 || threads_count <= 0)
+    {
+        std::fprintf(stderr, "Error: incorrect threads_count\n");
+        return 1;
+    }
+
+    shared.n = n;
+
+    // верхняя оценка n-го простого числа
+    if (n < 6)
+    {
+        const unsigned long long small_primes[] = {2, 3, 5, 7, 11};
+        shared.limit = small_primes[n - 1];
+    }
+    else
+    {
+        double nd = (double)n;
+        shared.limit = (unsigned long long)
+            (nd * (std::log(nd) + std::log(std::log(nd)))) + 1;
+    }
+
+    shared.blocks_count =
+        (std::size_t)((shared.limit - 1) / N + 1);
+
+    try
+    {
+        threads = new pthread_t[threads_count];
+        args = new Args[threads_count];
+        shared.blocks.resize(shared.blocks_count);
+    }
+    catch (const std::bad_alloc&)
+    {
+        delete[] threads;
+        delete[] args;
+
+        std::fprintf(stderr, "Error: cannot allocate memory\n");
+        return 1;
+    }
+
+    // инициализируем аргументы
+    for (int i = 0; i < threads_count; i++)
+    {
+        args[i].g_threads_count = threads_count;
+        args[i].o_thread_number = i;
+        args[i].g_shared = &shared;
+    }
+
+    struct timespec start, finish;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    pthread_mutex_lock(&shared.mutex);
+
+    bool is_okay = 1;
+    int thread_num;
+
+    // запускаем потоки
+    for (thread_num = 1; thread_num < threads_count; thread_num++)
+    {
+        is_okay = (pthread_create(
+            threads + thread_num,
+            0,
+            thread_function,
+            args + thread_num) == 0);
+
+        if (!is_okay)
+            break;
+    }
+
+    shared.everything_started = is_okay;
+
+    pthread_mutex_unlock(&shared.mutex);
+
+    if (!is_okay)
+    {
+        std::fprintf(stderr, "Error: couldn't start all threads\n");
+
+        for (int i = 1; i < thread_num; i++)
+            pthread_join(threads[i], 0);
+
+        pthread_mutex_destroy(&shared.mutex);
+
+        delete[] args;
+        delete[] threads;
+
+        return 1;
+    }
+
+    // основной поток также участвует в вычислениях
+    thread_function(args);
+
+    // ждем окончания работы остальных потоков
+    for (int i = 1; i < threads_count; i++)
+        pthread_join(threads[i], 0);
+
+    clock_gettime(CLOCK_MONOTONIC, &finish);
+
+    double elapsed =
+        (finish.tv_sec - start.tv_sec)
+        + (finish.tv_nsec - start.tv_nsec) * 1e-9;
+
+    std::printf("n-th prime: %llu\n", shared.result);
+    std::printf("Elapsed time: %.6f seconds\n", elapsed);
+
+    pthread_mutex_destroy(&shared.mutex);
+
+    delete[] args;
+    delete[] threads;
+
+    return 0;
+}
