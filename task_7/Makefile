@@ -14,7 +14,6 @@ HEADERS = *.h
 SOURCES = *.cpp
 
 ifeq ($(UNAME_S),Darwin)
-	# Apple Clang uses -Wformat; SSE math and suggest-attribute are GCC-specific.
 	CXXFLAGS ?= -std=c++17 $(filter-out -Wformat=1,$(COMMON_FLAGS)) -Wformat
 	FPFLAGS = -ffp-model=strict -ffp-contract=off
 else

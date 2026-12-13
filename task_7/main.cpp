@@ -1,6 +1,5 @@
 #include "./headers_and_defines.h"
 
-
 #define N 2000
 
 using ulli = unsigned long long int;
@@ -15,7 +14,7 @@ enum STATUS
     ErrorClock     = 5
 };
 
-bool is_prime(unsigned long long int number)
+bool is_prime(ulli number)
 {
     if (number <= 1)
         return 0;
@@ -23,12 +22,11 @@ bool is_prime(unsigned long long int number)
     if (number == 2)
         return 1;
 
-
     if (number % 2 == 0)
         return 0;
 
-    unsigned long long int sq = (unsigned long long int)std::sqrt(number);
-    for (unsigned long long int i = 3; i <= sq; i += 2)
+    ulli sq = (ulli)std::sqrt(number);
+    for (ulli i = 3; i <= sq; i += 2)
         if (number % i == 0)
             return 0;
 
@@ -37,47 +35,36 @@ bool is_prime(unsigned long long int number)
 
 struct Gate
 {
-    public:
-        pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-        bool everything_started = 0;
-        pthread_cond_t read_turn = PTHREAD_COND_INITIALIZER;
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    bool everything_started = 0;
+};
 
-	int next_reader  = 0;
+struct Result
+{
+    ulli total_amount = 0;
+    ulli max_delta = 0;
 };
 
 class Args
 {
     public:
         int n = 0;
-
         int g_threads_count = 0;
         int o_thread_number = 0;
 
         double o_cpu_time = 0.;
+        ulli o_result = 0;
+        STATUS o_status = STATUS::Ok;
 
         pthread_barrier_t* g_barrier = 0;
-        STATUS* g_status = 0; // общая ошибка
+        Gate* g_gate = 0;
+        Result* g_result = 0;
 
-	unsigned long long int o_start = 0;
-        unsigned long long int o_end = 0;
+        ulli* g_first_primes = 0;
+        ulli* g_last_primes = 0;
+        ulli* g_local_amount = 0;
+        ulli* g_deltas = 0;
 
-        Gate* g_gate = 0; // нужно для входа в сами потоки, чтобы не было проблем с выходом и отчищением памяти
-        STATUS o_status = STATUS::Ok;
-    
-    
-	ulli* g_first_primes = 0;
-	ulli* g_last_primes  = 0;
-
-	ulli*           g_local_amount = 0;
-
-	ulli*  g_deltas = 0;
-
-	int g_total_amount = 0;
-
-	//ulli g_total_block_count = 0;
-	ulli o_current_block = 0;
-
-	ulli max_delta = 0;
     public:
         Args()                       = default;
         ~Args()                      = default;
@@ -91,7 +78,6 @@ void* thread_function(void* _args)
 {
     Args* args = (Args*)_args;
     Gate* gate = args->g_gate;
-    int thread_number = args->o_thread_number;
     timespec begin, finish;
     int clock_status = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &begin);
 
@@ -102,97 +88,84 @@ void* thread_function(void* _args)
         return 0;
     }
 
-    // по одиночку заходим и присваиваем начальную зону
-    while (gate->next_reader != thread_number)
-        pthread_cond_wait(&gate->read_turn, &gate->mutex);
-
-    args->o_status = *args->g_status;
-    gate->next_reader++;
-    pthread_cond_broadcast(&gate->read_turn);
     pthread_mutex_unlock(&gate->mutex);
 
+    int m = args->o_thread_number;
+    int p = args->g_threads_count;
+    ulli n = args->n;
+    ulli last_prime = 0;
+    ulli& total = args->g_result->total_amount;
+    ulli& max_delta = args->g_result->max_delta;
 
-    while (1)
+    for (ulli start = (ulli)m * N; ; start += (ulli)p * N)
     {
-	ulli current_prime = 0;
-	ulli prev_prime = 0;
-	args->g_local_amount[thread_number] = 0;
+        ulli count = 0;
+        ulli first = 0;
+        ulli last = 0;
+        ulli delta = 0;
 
-	args->g_first_primes[thread_number] = 0;
-	args->g_last_primes[thread_number] = 0;
-	args->g_deltas[thread_number] = 0;
-	
-	for (ulli i = args->o_start; i < args->o_start + N; i++)
-    	{
-            if (is_prime(i))
-	    {
-                //std::fprintf(stderr, "founded prime: %llu\n", i);
-		args->g_local_amount[thread_number]++;
-		if (current_prime == 0)
-		{
-                    args->g_first_primes[thread_number] = i; 
-		}
-                else
-                {
-                    prev_prime = current_prime;
-		    current_prime = i;
-		}
-                current_prime = i;
-		
-		if ((prev_prime != 0 && current_prime != 0) && (current_prime - prev_prime > args->g_deltas[thread_number]))
-                {
-                    args->g_deltas[thread_number] = current_prime - prev_prime;
-		}
-
-		args->g_last_primes[thread_number] = current_prime;
-	    }
-
-	    if (args->g_local_amount[thread_number] >= (ulli)args->n)
-		    break;
-	}
-	
-	pthread_barrier_wait(args->g_barrier);
-
-	if (thread_number == 0)
-	{
-            for (int i = 0; i < args->g_threads_count; i++)
-	    	args->g_total_amount += args->g_local_amount[i];
-	    for (int i = 0; i < args->g_threads_count; i++)
-	        (args + i)->g_total_amount = args->g_total_amount;
-	}
-
-	// pthread_barrier_wait(args->g_barrier);
-	// подводим итоги
-	// нулевой поток должен выбирать максимальную дельту по потокам и дельту на стыках
-	if (thread_number == 0)
+        for (ulli i = start; i < start + N && count < n - total; i++)
         {
-            ulli max = 0;
-	    for (int i = 0; i < args->g_threads_count; i++)
-	        max = args->g_deltas[i] > max ? args->g_deltas[i] : max;
-	    
-            std::fprintf(stderr, "max_delta: %llu\n", max);
-	}
+            if (!is_prime(i))
+                continue;
 
+            if (count == 0)
+                first = i;
+            else
+                delta = std::max(delta, i - last);
 
-	pthread_barrier_wait(args->g_barrier);
+            last = i;
+            count++;
+        }
 
-	if (args->g_total_amount >= args->n)
+        args->g_local_amount[m] = count;
+        args->g_first_primes[m] = first;
+        args->g_last_primes[m] = last;
+        args->g_deltas[m] = delta;
+
+        pthread_barrier_wait(args->g_barrier);
+
+        if (m == 0)
+        {
+            for (int i = 0; i < p && total < n; i++)
+            {
+                count = args->g_local_amount[i];
+                if (count == 0)
+                    continue;
+
+                if (count > n - total)
+                {
+                    ulli block_start = start + (ulli)i * N;
+                    for (ulli j = block_start; j < block_start + N && total < n; j++)
+                    {
+                        if (!is_prime(j))
+                            continue;
+
+                        if (last_prime != 0)
+                            max_delta = std::max(max_delta, j - last_prime);
+
+                        last_prime = j;
+                        total++;
+                    }
+                    break;
+                }
+
+                if (last_prime != 0)
+                    max_delta = std::max(max_delta, args->g_first_primes[i] - last_prime);
+
+                max_delta = std::max(max_delta, args->g_deltas[i]);
+                last_prime = args->g_last_primes[i];
+                total += count;
+            }
+        }
+
+        pthread_barrier_wait(args->g_barrier);
+
+        if (total == n)
             break;
-
-	args->o_start += (args->g_threads_count) * N;
-	args->o_end  = args->o_start + N;
-
-
-        //std::fprintf(stderr, "thread_num: %d, start: %llu, end: %llu\n", thread_number, args->o_start, args->o_end);
-        //std::fprintf(stderr, "g_total_amout: %d\n", args->g_total_amount);
-        
-	//args->o_current_block += (args->g_threads_count - 1);
-	//args->o_start = args->o_current_block * N;
-	//args->o_end   = (args->o_current_block + 1) * N;
     }
 
-    std::fprintf(stderr, "thread_num: %d, start: %llu, end: %llu\n", thread_number, args->o_start, args->o_end);
-    std::fprintf(stderr, "g_total_amout: %d\n", args->g_total_amount);
+    args->o_result = max_delta;
 
     if (clock_status == 0 && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &finish) == 0)
         args->o_cpu_time = (finish.tv_sec - begin.tv_sec) + (finish.tv_nsec - begin.tv_nsec) * 1e-9;
@@ -205,13 +178,13 @@ void* thread_function(void* _args)
 int main(int argc, char** argv)
 {
     int threads_count          = 0;
-    int n = 0;
+    int n                      = 0;
     pthread_t* threads         = 0;
     Args* args                 = 0;
     STATUS status              = STATUS::Ok;
     pthread_barrier_t barrier;
     Gate gate;
-    ulli res = 0;
+    Result result;
     ulli* deltas = 0;
     ulli* min_primes = 0;
     ulli* max_primes = 0;
@@ -230,55 +203,46 @@ int main(int argc, char** argv)
         return STATUS::ErrorArguments;
     }
 
-    if (threads_count <= 0 || n <= 2)
+    if (threads_count <= 0 || n < 2)
     {
-        std::fprintf(stderr, "Error: p must be > 0 and n > 2\n");
+        std::fprintf(stderr, "Error: p must be > 0 and n >= 2\n");
         return STATUS::ErrorArguments;
     }
 
-    // аллоцируем память
     try
     {
         threads = new pthread_t[threads_count];
         args    = new Args[threads_count];
-    
-        deltas = new unsigned long long int[threads_count];
-	min_primes = new unsigned long long int[threads_count];
-	max_primes = new unsigned long long int[threads_count];
+
+        deltas = new ulli[threads_count];
+        min_primes = new ulli[threads_count];
+        max_primes = new ulli[threads_count];
         local_amount = new ulli[threads_count];
     }
     catch (const std::bad_alloc&)
     {
-        if (threads)
-            delete[] threads;
-        if (args)
-            delete[] args;
-	if (deltas)
-	    delete[] deltas;
-	if (min_primes)
-	    delete[] min_primes;
-	if (max_primes)
-	    delete[] max_primes;
-	if (local_amount)
-            delete[] local_amount;
+        delete[] threads;
+        delete[] args;
+        delete[] deltas;
+        delete[] min_primes;
+        delete[] max_primes;
+        delete[] local_amount;
         std::fprintf(stderr, "Error: cannot allocate memory for threads or args\n");
         return STATUS::ErrorResources;
     }
 
-    // инициализируем барьер
     if (pthread_barrier_init(&barrier, 0, threads_count) != 0)
     {
         delete[] threads;
         delete[] args;
-	delete[] deltas;
-	delete[] min_primes;
-	delete[] max_primes;
-	delete[] local_amount;
+        delete[] deltas;
+        delete[] min_primes;
+        delete[] max_primes;
+        delete[] local_amount;
         std::fprintf(stderr, "Error: couldn't init barrier\n");
         return STATUS::ErrorResources;
     }
 
-    // инициализируем аргументы
     for (int i = 0; i < threads_count; i++)
     {
         args[i].n = n;
@@ -286,23 +250,17 @@ int main(int argc, char** argv)
         args[i].g_threads_count = threads_count;
         args[i].o_thread_number = i;
         args[i].g_barrier       = &barrier;
-        args[i].g_status        = &status;
+        args[i].g_result        = &result;
         args[i].g_gate          = &gate;
 
-        args[i].g_deltas = deltas;
-	args[i].g_first_primes = min_primes;
-	args[i].g_last_primes = max_primes;
+        args[i].g_deltas       = deltas;
+        args[i].g_first_primes = min_primes;
+        args[i].g_last_primes  = max_primes;
         args[i].g_local_amount = local_amount;
-	args[i].o_start = i * N;
-	args[i].o_end   = args[i].o_start + N;
-
-	//args[i].g_total_block_count = n / N + (n % N != 0);
-	args[i].o_current_block = i;
     }
 
     pthread_mutex_lock(&gate.mutex);
-    // запускаем потоки
-    bool is_okay = 1; // при = 0 будет неправильно работать в случае одного потока, так как нечего запускать и все и так хорошо
+    bool is_okay = 1;
     int thread_num;
     for (thread_num = 1; thread_num < threads_count; thread_num++)
     {
@@ -313,7 +271,7 @@ int main(int argc, char** argv)
     gate.everything_started = is_okay;
     pthread_mutex_unlock(&gate.mutex);
 
-    if (is_okay) // успешно запустились все потоки
+    if (is_okay)
     {
         thread_function(args + 0);
     }
@@ -325,36 +283,32 @@ int main(int argc, char** argv)
             pthread_join(*(threads + t), 0);
 
         pthread_barrier_destroy(&barrier);
-        pthread_cond_destroy(&gate.read_turn);
         pthread_mutex_destroy(&gate.mutex);
 
         delete[] args;
         delete[] threads;
-	delete[] deltas;
-	delete[] min_primes;
-	delete[] max_primes;
-	delete[] local_amount;
+        delete[] deltas;
+        delete[] min_primes;
+        delete[] max_primes;
+        delete[] local_amount;
 
         return STATUS::ErrorResources;
     }
 
-    // ждем окончания работы всех потоков
     for (int i = 1; i < threads_count; i++)
         pthread_join(*(threads + i), 0);
 
-    if (status == STATUS::Ok)
-    {
-        for (int i = 0; i < threads_count; i++)
-            if (args[i].o_status != STATUS::Ok)
-            {
-                status = args[i].o_status;
-                break;
-            }
-    }
+    for (int i = 0; i < threads_count; i++)
+        if (args[i].o_status != STATUS::Ok)
+        {
+            status = args[i].o_status;
+            break;
+        }
 
     if (status == STATUS::Ok)
     {
-        std::fprintf(stdout, "RESULT %llu\n", res);
+        ulli res = args[0].o_result;
+        std::printf("Result = %llu\n", res);
 
         double total_time = 0.;
         for (int i = 0; i < threads_count; i++)
@@ -367,9 +321,7 @@ int main(int argc, char** argv)
     else
         std::fprintf(stderr, "Error: couldn't measure thread CPU time\n");
 
-    // с уважением выходим из программы
     pthread_barrier_destroy(&barrier);
-    pthread_cond_destroy(&gate.read_turn);
     pthread_mutex_destroy(&gate.mutex);
 
     delete[] args;
@@ -378,7 +330,7 @@ int main(int argc, char** argv)
     delete[] min_primes;
     delete[] max_primes;
     delete[] local_amount;
-   
+
     return status;
 }
 
